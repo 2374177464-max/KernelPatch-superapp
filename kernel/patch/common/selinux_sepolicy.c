@@ -917,6 +917,31 @@ static int kp_blob_count(const unsigned char *blob, size_t len, const char *need
     return count;
 }
 
+static inline bool kp_is_ascii_alpha(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+/* Token-delimited search: require non-alphabetic bytes on both sides so short
+ * root markers do not false-positive inside stock compound SELinux type names
+ * (e.g. "ksu" inside Xiaomi HyperOS "vendor_frameworksutils_launcher" or
+ * "xposed" inside "exposed"), while still matching exact symbols and
+ * underscore-delimited names such as "ksu", "ksu_file", and "magisk_file". */
+static int kp_blob_count_token(const unsigned char *blob, size_t len, const char *needle)
+{
+    size_t n = lib_strlen(needle);
+    int count = 0;
+
+    if (!n || len < n) return 0;
+    for (size_t i = 0; i + n <= len && count < 999; i++) {
+        if (blob[i] != (unsigned char)needle[0]) continue;
+        if (i > 0 && kp_is_ascii_alpha(blob[i - 1])) continue;
+        if (i + n < len && kp_is_ascii_alpha(blob[i + n])) continue;
+        if (lib_memcmp(blob + i, needle, n) == 0) count++;
+    }
+    return count;
+}
+
 /* Names that only appear in a policy once a root manager patched it (the same
  * set the on-device detectors probe for).  Explicit calls on purpose: an array
  * of string pointers inside kpimg is not relocated at load time, so its entries
@@ -925,37 +950,52 @@ static bool kp_blob_is_clean(const void *blob, size_t len)
 {
     int n;
 
-    n = kp_blob_count(blob, len, "magisk");
+    n = kp_blob_count_token(blob, len, "magisk");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'magisk' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "ksu");
+    n = kp_blob_count_token(blob, len, "magiskpolicy");
+    if (n) {
+        log_boot("selinux_sepolicy: policy blob carries 'magiskpolicy' x%d\n", n);
+        return false;
+    }
+    n = kp_blob_count_token(blob, len, "ksu");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'ksu' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "apatch");
+    n = kp_blob_count_token(blob, len, "ksud");
+    if (n) {
+        log_boot("selinux_sepolicy: policy blob carries 'ksud' x%d\n", n);
+        return false;
+    }
+    n = kp_blob_count_token(blob, len, "kernelsu");
+    if (n) {
+        log_boot("selinux_sepolicy: policy blob carries 'kernelsu' x%d\n", n);
+        return false;
+    }
+    n = kp_blob_count_token(blob, len, "apatch");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'apatch' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "supolicy");
+    n = kp_blob_count_token(blob, len, "supolicy");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'supolicy' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "lsposed");
+    n = kp_blob_count_token(blob, len, "lsposed");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'lsposed' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "droidspaces");
+    n = kp_blob_count_token(blob, len, "droidspaces");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'droidspaces' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "xposed");
+    n = kp_blob_count_token(blob, len, "xposed");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'xposed' x%d\n", n);
         return false;
@@ -964,10 +1004,345 @@ static bool kp_blob_is_clean(const void *blob, size_t len)
 }
 
 typedef int (*security_read_policy_compat_fn)(void *state, void **data, size_t *len);
+typedef int (*security_read_policy_2arg_fn)(void **data, size_t *len);
+typedef void *(*kp_vmalloc_user_fn)(unsigned long size);
 
 static security_read_policy_compat_fn kp_security_read_policy_compat;
 static unsigned long kp_sepolicy_state_addr;
 static bool kp_sepolicy_read_logged;
+
+/* ---- < 5.10 security_read_policy overflow guard ----
+ *
+ * On legacy kernels (< 5.10, e.g. 4.19), security_load_policy() stores the raw
+ * input length in policydb.len while policydb_read() adds missing self-bits in
+ * type_attr_map_array (+12 bytes per empty attribute in secilc policies).
+ * security_read_policy() allocates vmalloc_user(policydb.len) and calls
+ * policydb_write(), whose put_entry() lacks bounds checks on 4.14/4.19 and
+ * writes past the vmalloc guard page (or fails -EINVAL on 5.4).
+ *
+ * Redirect policydb_write() into a generously sized vmalloc_user buffer when
+ * inside security_read_policy(), retrying once outside policy_rwlock if the
+ * initial cached capacity is missing or too small.
+ */
+
+#define KP_READ_GUARD_SLOTS 8
+#define KP_READ_GUARD_MIN_SLACK (256u << 10)
+#define KP_READ_GUARD_MAX_IN_LEN (32u << 20)
+
+struct kp_read_guard_slot
+{
+    void *task;
+    uint64_t raw_args[3];
+    void **data_ptr;
+    size_t *len_ptr;
+    void *big_buf;
+    size_t big_cap;
+    char *orig_fp_data;
+    size_t orig_fp_len;
+    size_t written;
+    size_t need_cap;
+    bool active;
+    bool two_arg;
+    bool swapped;
+    bool overflowed;
+};
+
+static DEFINE_SPINLOCK(g_read_guard_lock);
+static struct kp_read_guard_slot g_read_guard_slots[KP_READ_GUARD_SLOTS];
+static size_t g_read_guard_last_cap;
+static kp_vmalloc_user_fn kp_vmalloc_user_sym;
+static bool g_read_guard_installed;
+static bool g_read_guard_expand_logged;
+
+static void *kp_alloc_user_blob(unsigned long size)
+{
+    void *p;
+
+    if (kp_vmalloc_user_sym) return kp_vmalloc_user_sym(size);
+    p = kp_vmalloc(size);
+    if (p) lib_memset(p, 0, size);
+    return p;
+}
+
+static void kp_read_guard_free(const void *addr)
+{
+    if (!addr) return;
+    if (kfunc(kvfree)) kfunc(kvfree)(addr);
+    else kp_vfree(addr);
+}
+
+static struct kp_read_guard_slot *kp_find_read_guard_slot(void *task)
+{
+    unsigned long flags;
+    struct kp_read_guard_slot *found = NULL;
+
+    flags = kp_private_spin_lock(&g_read_guard_lock);
+    for (int i = 0; i < KP_READ_GUARD_SLOTS; i++) {
+        if (g_read_guard_slots[i].active && g_read_guard_slots[i].task == task) {
+            found = &g_read_guard_slots[i];
+            break;
+        }
+    }
+    kp_private_spin_unlock(&g_read_guard_lock, flags);
+    return found;
+}
+
+static bool kp_read_guard_bind_out_ptrs(struct kp_read_guard_slot *s, const struct policy_file *fp)
+{
+    void **dp;
+    size_t *lp;
+
+    if (s->data_ptr && s->len_ptr) return true;
+
+    /* Standard 4.19-5.4 3-arg ABI: (struct selinux_state *, void **data, size_t *len) */
+    dp = (void **)(uintptr_t)s->raw_args[1];
+    lp = (size_t *)(uintptr_t)s->raw_args[2];
+    if (!is_bad_address(dp) && !is_bad_address(lp) && *dp == fp->data && *lp == fp->len) {
+        s->data_ptr = dp;
+        s->len_ptr = lp;
+        s->two_arg = false;
+        return true;
+    }
+
+    /* LTO-folded or 2-arg ABI: (void **data, size_t *len) */
+    dp = (void **)(uintptr_t)s->raw_args[0];
+    lp = (size_t *)(uintptr_t)s->raw_args[1];
+    if (!is_bad_address(dp) && !is_bad_address(lp) && *dp == fp->data && *lp == fp->len) {
+        s->data_ptr = dp;
+        s->len_ptr = lp;
+        s->two_arg = true;
+        return true;
+    }
+
+    return false;
+}
+
+static void before_security_read_policy_guard(hook_fargs3_t *a, void *u)
+{
+    unsigned long flags;
+    size_t hint_cap;
+    void *buf = NULL;
+
+    flags = kp_private_spin_lock(&g_read_guard_lock);
+    hint_cap = g_read_guard_last_cap;
+    kp_private_spin_unlock(&g_read_guard_lock, flags);
+
+    if (hint_cap > 0) buf = kp_alloc_user_blob(hint_cap);
+
+    flags = kp_private_spin_lock(&g_read_guard_lock);
+    for (int i = 0; i < KP_READ_GUARD_SLOTS; i++) {
+        if (!g_read_guard_slots[i].active) {
+            struct kp_read_guard_slot *s = &g_read_guard_slots[i];
+            s->active = true;
+            s->task = current;
+            s->raw_args[0] = a->arg0;
+            s->raw_args[1] = a->arg1;
+            s->raw_args[2] = a->arg2;
+            s->data_ptr = NULL;
+            s->len_ptr = NULL;
+            s->two_arg = false;
+            s->big_buf = buf;
+            s->big_cap = buf ? hint_cap : 0;
+            s->orig_fp_data = NULL;
+            s->orig_fp_len = 0;
+            s->written = 0;
+            s->need_cap = 0;
+            s->swapped = false;
+            s->overflowed = false;
+            buf = NULL;
+            break;
+        }
+    }
+    kp_private_spin_unlock(&g_read_guard_lock, flags);
+
+    if (buf) kp_vfree(buf);
+}
+
+static void before_policydb_write_guard(hook_fargs2_t *a, void *u)
+{
+    struct policy_file *fp = (struct policy_file *)(uintptr_t)a->arg1;
+    struct kp_read_guard_slot *s;
+    size_t slack, need;
+
+    if (is_bad_address(fp) || !fp->data || !fp->len || fp->len > KP_READ_GUARD_MAX_IN_LEN) return;
+
+    s = kp_find_read_guard_slot(current);
+    if (!s) return;
+
+    /* Verify the caller's (data_ptr, len_ptr) against fp before intercepting,
+     * so an unexpected LTO-folded signature never dereferences bogus pointers. */
+    if (!kp_read_guard_bind_out_ptrs(s, fp)) return;
+
+    slack = fp->len >> 1;
+    if (slack < KP_READ_GUARD_MIN_SLACK) slack = KP_READ_GUARD_MIN_SLACK;
+    need = fp->len + slack;
+    if (need < fp->len) return;
+
+    if (!s->big_buf || s->big_cap < need) {
+        s->need_cap = need;
+        s->swapped = false;
+        a->skip_origin = 1;
+        a->ret = (uint64_t)(int64_t)(-EAGAIN);
+        return;
+    }
+
+    /* Store state in the per-task slot rather than a->local: hook_wrap chains
+     * share a single hook_fargs instance, and android/sepolicy_flags.c uses
+     * a->local.data0 on the same policydb_write hook chain. */
+    s->orig_fp_data = fp->data;
+    s->orig_fp_len = fp->len;
+    s->swapped = true;
+    fp->data = (char *)s->big_buf;
+    fp->len = s->big_cap;
+}
+
+static void after_policydb_write_guard(hook_fargs2_t *a, void *u)
+{
+    struct policy_file *fp = (struct policy_file *)(uintptr_t)a->arg1;
+    struct kp_read_guard_slot *s;
+    char *orig_data;
+    size_t orig_len, written;
+
+    if (is_bad_address(fp)) return;
+    s = kp_find_read_guard_slot(current);
+    if (!s || !s->swapped) return;
+
+    orig_data = s->orig_fp_data;
+    orig_len = s->orig_fp_len;
+    s->swapped = false;
+
+    if ((int)a->ret != 0) {
+        fp->data = orig_data;
+        fp->len = orig_len;
+        return;
+    }
+
+    written = (size_t)(fp->data - (char *)s->big_buf);
+    if (written <= orig_len) {
+        lib_memcpy(orig_data, s->big_buf, written);
+        fp->data = orig_data + written;
+        fp->len = orig_len - written;
+        s->overflowed = false;
+    } else {
+        s->written = written;
+        s->overflowed = true;
+        fp->data = orig_data;
+        fp->len = orig_len;
+    }
+}
+
+static void after_security_read_policy_guard(hook_fargs3_t *a, void *u)
+{
+    struct kp_read_guard_slot *s;
+    void *orig_ptr;
+    unsigned long flags;
+
+    s = kp_find_read_guard_slot(current);
+    if (!s) return;
+    orig_ptr = wrap_get_origin_func(a);
+
+    for (int tries = 0; tries < 2 && (int)a->ret == -EAGAIN && s->need_cap > 0 && s->data_ptr && s->len_ptr; tries++) {
+        size_t cap = s->need_cap;
+        void *new_buf;
+
+        s->need_cap = 0;
+        s->overflowed = false;
+        s->written = 0;
+        if (*s->data_ptr) {
+            kp_read_guard_free(*s->data_ptr);
+            *s->data_ptr = NULL;
+        }
+        *s->len_ptr = 0;
+        if (s->big_buf) {
+            kp_vfree(s->big_buf);
+            s->big_buf = NULL;
+            s->big_cap = 0;
+        }
+
+        new_buf = kp_alloc_user_blob(cap);
+        if (!new_buf) {
+            a->ret = (uint64_t)(int64_t)(-ENOMEM);
+            break;
+        }
+        s->big_buf = new_buf;
+        s->big_cap = cap;
+
+        flags = kp_private_spin_lock(&g_read_guard_lock);
+        if (cap > g_read_guard_last_cap) g_read_guard_last_cap = cap;
+        kp_private_spin_unlock(&g_read_guard_lock, flags);
+
+        if (s->two_arg) {
+            security_read_policy_2arg_fn orig_fn2 = (security_read_policy_2arg_fn)orig_ptr;
+            a->ret = (uint64_t)(int64_t)orig_fn2(s->data_ptr, s->len_ptr);
+        } else {
+            security_read_policy_compat_fn orig_fn3 = (security_read_policy_compat_fn)orig_ptr;
+            a->ret = (uint64_t)(int64_t)orig_fn3((void *)(uintptr_t)s->raw_args[0], s->data_ptr, s->len_ptr);
+        }
+    }
+
+    if ((int)a->ret == 0 && s->overflowed && s->big_buf && s->data_ptr && s->len_ptr) {
+        if (*s->data_ptr) kp_read_guard_free(*s->data_ptr);
+        *s->data_ptr = s->big_buf;
+        *s->len_ptr = s->written;
+        s->big_buf = NULL;
+        if (!g_read_guard_expand_logged) {
+            g_read_guard_expand_logged = true;
+            log_boot("selinux_sepolicy: expanded read buffer to %zu bytes to prevent policydb_write overflow\n",
+                     s->written);
+        }
+    } else if (s->big_buf) {
+        kp_vfree(s->big_buf);
+        s->big_buf = NULL;
+    }
+
+    flags = kp_private_spin_lock(&g_read_guard_lock);
+    s->task = NULL;
+    s->raw_args[0] = 0;
+    s->raw_args[1] = 0;
+    s->raw_args[2] = 0;
+    s->data_ptr = NULL;
+    s->len_ptr = NULL;
+    s->two_arg = false;
+    s->big_cap = 0;
+    s->orig_fp_data = NULL;
+    s->orig_fp_len = 0;
+    s->written = 0;
+    s->need_cap = 0;
+    s->swapped = false;
+    s->overflowed = false;
+    s->active = false;
+    kp_private_spin_unlock(&g_read_guard_lock, flags);
+}
+
+static void kp_install_read_guard(void)
+{
+    unsigned long read_addr, write_addr;
+    hook_err_t rerr, werr;
+
+    if (g_read_guard_installed || kver >= VERSION(5, 10, 0)) return;
+    read_addr = lookup_name_with_suffix("security_read_policy");
+    write_addr = lookup_name_with_suffix("policydb_write");
+    if (!read_addr || !write_addr) return;
+
+    kp_vmalloc_user_sym = (kp_vmalloc_user_fn)lookup_name_with_suffix("vmalloc_user");
+
+    /* Install policydb_write guard before android_sepolicy_flags_fix() so our
+     * before handler swaps fp->data first and sepolicy_flags patches the
+     * expanded buffer before our after handler copies/hands it off. */
+    werr = hook_wrap2((void *)write_addr, before_policydb_write_guard, after_policydb_write_guard, NULL);
+    if (werr != HOOK_NO_ERR) {
+        log_boot("selinux_sepolicy: hook policydb_write guard rc=%d\n", werr);
+        return;
+    }
+    rerr = hook_wrap3((void *)read_addr, before_security_read_policy_guard, after_security_read_policy_guard, NULL);
+    if (rerr != HOOK_NO_ERR) {
+        hook_unwrap((void *)write_addr, before_policydb_write_guard, after_policydb_write_guard);
+        log_boot("selinux_sepolicy: hook security_read_policy guard rc=%d\n", rerr);
+        return;
+    }
+    g_read_guard_installed = true;
+    log_boot("selinux_sepolicy: installed policydb_write overflow guard (kver %x)\n", kver);
+}
 
 static int kp_sepolicy_read(void **data, size_t *len)
 {
@@ -1062,12 +1437,12 @@ static void kp_capture_policy_load(uint64_t ret)
     rc = kp_sepolicy_read(&data, &len);
     if (rc == -ENOENT) return;
     if (rc || !data || !len) {
-        if (data && kfunc(kvfree)) kfunc(kvfree)(data);
+        if (data) kp_read_guard_free(data);
         return;
     }
     if (!kp_blob_looks_valid(data, len)) {
         logkfw("selinux_sepolicy: serialized policy rejected (len %zu), ignoring this load\n", len);
-        if (kfunc(kvfree)) kfunc(kvfree)(data);
+        kp_read_guard_free(data);
         return;
     }
 
@@ -1088,7 +1463,7 @@ static void kp_capture_policy_load(uint64_t ret)
                      len, g_clean_policyload);
         }
     }
-    if (kfunc(kvfree)) kfunc(kvfree)(data);
+    kp_read_guard_free(data);
 }
 
 /* >= 6.4: only the return value is used, see above. */
@@ -1112,7 +1487,9 @@ static void kp_install_load_hook(void)
 {
     unsigned long addr;
 
-    if (g_load_hook_installed || !selinux_sepolicy_supported()) return;
+    if (!selinux_sepolicy_supported()) return;
+    kp_install_read_guard();
+    if (g_load_hook_installed) return;
     addr = lookup_name_with_suffix("security_load_policy");
     if (!addr) return;
     if (selinux_hide_is_without_sepolicy_state_version())
@@ -1142,9 +1519,9 @@ static void kp_log_blob_diag(const char *tag, const void *blob, size_t len)
              kp_blob_count(blob, len, "app_zygote"), kp_blob_count(blob, len, "dex2oat"),
              kp_blob_count(blob, len, "adbroot"));
     log_boot("selinux_sepolicy:   root names: magisk=%d ksu=%d apatch=%d lsposed=%d xposed=%d droidspaces=%d\n",
-             kp_blob_count(blob, len, "magisk"), kp_blob_count(blob, len, "ksu"),
-             kp_blob_count(blob, len, "apatch"), kp_blob_count(blob, len, "lsposed"),
-             kp_blob_count(blob, len, "xposed"), kp_blob_count(blob, len, "droidspaces"));
+             kp_blob_count_token(blob, len, "magisk"), kp_blob_count_token(blob, len, "ksu"),
+             kp_blob_count_token(blob, len, "apatch"), kp_blob_count_token(blob, len, "lsposed"),
+             kp_blob_count_token(blob, len, "xposed"), kp_blob_count_token(blob, len, "droidspaces"));
 }
 
 static bool g_snapshot_dirty;
@@ -1167,7 +1544,8 @@ static void kp_probe_snapshot_domains(void)
     int hits = 0;
 
     if (!g_backup_ready) return;
-    kp_probe_one("u:r:su:s0", &hits);
+    /* Do not probe u:r:su:s0: stock Android 16/17 / OEM policies may ship a
+     * base 'su' type on user builds.  APatch and Magisk both use 'magisk'. */
     kp_probe_one("u:r:ksu:s0", &hits);
     kp_probe_one("u:r:magisk:s0", &hits);
     kp_probe_one("u:r:lsposed:s0", &hits);
@@ -1208,12 +1586,12 @@ static int kp_dup_sepolicy(void)
         rc = kp_sepolicy_read(&data, &len);
         if (rc || !data || !len) {
             log_boot("selinux_sepolicy: security_read_policy failed rc=%d\n", rc);
-            if (data && kfunc(kvfree)) kfunc(kvfree)(data);
+            if (data) kp_read_guard_free(data);
             return rc ? rc : -EINVAL;
         }
         if (!kp_blob_looks_valid(data, len)) {
             logkfw("selinux_sepolicy: serialized policy rejected (len %zu), no snapshot\n", len);
-            if (kfunc(kvfree)) kfunc(kvfree)(data);
+            kp_read_guard_free(data);
             return -EINVAL;
         }
         owned = true;
@@ -1289,7 +1667,7 @@ out_free:
     if (pol) kp_vfree(pol);
     if (sidtab) kp_vfree(sidtab);
 out:
-    if (owned && data && kfunc(kvfree)) kfunc(kvfree)(data);
+    if (owned && data) kp_read_guard_free(data);
     return rc;
 }
 
